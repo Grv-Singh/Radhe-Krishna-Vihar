@@ -82,7 +82,31 @@ export default function App() {
   const [authStatus, setAuthStatus] = useState('view'); // 'pending' | 'view' | 'edit'
   const [pin, setPin] = useState('');
   
-  const [plots, setPlots] = useState(plotsData);
+  // Load plots: merge persisted statuses from localStorage immediately on startup
+  const [plots, setPlots] = useState(() => {
+    try {
+      const saved = localStorage.getItem('rkv_plot_statuses');
+      if (saved) {
+        const savedStatuses = JSON.parse(saved);
+        if (savedStatuses && typeof savedStatuses === 'object') {
+          return plotsData.map(p => ({
+            ...p,
+            status: savedStatuses[p.id] ?? p.status
+          }));
+        }
+      }
+    } catch (e) {
+      console.error('Failed to load plot statuses from localStorage:', e);
+    }
+    return plotsData;
+  });
+
+  const [toastMsg, setToastMsg] = useState('');
+  const showToast = (msg) => {
+    setToastMsg(msg);
+    setTimeout(() => setToastMsg(''), 2500);
+  };
+
   const [statusFilter, setStatusFilter] = useState('All');
   const [sizeFilter, setSizeFilter] = useState('All');
   const [highlightedPlotId, setHighlightedPlotId] = useState(null);
@@ -90,20 +114,28 @@ export default function App() {
   const [imageSize, setImageSize] = useState({ width: 2000, height: 1500 });
   const imgRef = useRef(null);
 
-  // Fetch latest statuses from JSONBin on mount
+  // Fetch latest statuses from JSONBin on mount and keep localStorage synchronized
   useEffect(() => {
     fetch(`${BIN_URL}/latest`, { headers: BIN_HEADERS })
       .then(r => r.json())
       .then(json => {
         const savedStatuses = json.record;
         if (savedStatuses && typeof savedStatuses === 'object') {
-          setPlots(prev => prev.map(p => ({
-            ...p,
-            status: savedStatuses[p.id] ?? p.status
-          })));
+          setPlots(prev => {
+            const updated = prev.map(p => ({
+              ...p,
+              status: savedStatuses[p.id] ?? p.status
+            }));
+            try {
+              const toSave = {};
+              updated.forEach(p => { toSave[p.id] = p.status; });
+              localStorage.setItem('rkv_plot_statuses', JSON.stringify(toSave));
+            } catch (e) {}
+            return updated;
+          });
         }
       })
-      .catch(() => {}); // silently fall back to defaults
+      .catch(() => {}); // silently fall back to localStorage defaults
   }, []);
 
   useEffect(() => {
@@ -126,7 +158,7 @@ export default function App() {
     }
   };
 
-  const togglePlotStatus = async (id) => {
+  const togglePlotStatus = (id) => {
     if (authStatus !== 'edit') return;
     
     const plotToUpdate = plots.find(p => p.id === id);
@@ -136,13 +168,21 @@ export default function App() {
     const nextIdx = (statuses.indexOf(plotToUpdate.status) + 1) % statuses.length;
     const nextStatus = statuses[nextIdx];
 
-    // Optimistic UI update
+    // Optimistic UI update + instant synchronous localStorage persistence + async cloud sync
     setPlots(prev => {
       const updated = prev.map(p => p.id === id ? { ...p, status: nextStatus } : p);
 
-      // Save to JSONBin (all statuses)
       const toSave = {};
       updated.forEach(p => { toSave[p.id] = p.status; });
+
+      // 1. Immediate local persistence (haath ke haath save)
+      try {
+        localStorage.setItem('rkv_plot_statuses', JSON.stringify(toSave));
+      } catch (err) {
+        console.error('Failed to save to localStorage:', err);
+      }
+
+      // 2. Background cloud persistence
       fetch(BIN_URL, {
         method: 'PUT',
         headers: BIN_HEADERS,
@@ -151,6 +191,18 @@ export default function App() {
 
       return updated;
     });
+
+    showToast(`Plot ${id}: ${nextStatus} (Saved)`);
+  };
+
+  const handleResetStatuses = () => {
+    if (window.confirm('Kya aap sabhi plots ka status default par reset karna chahte hain?')) {
+      try {
+        localStorage.removeItem('rkv_plot_statuses');
+      } catch (e) {}
+      setPlots(plotsData);
+      showToast('Sabhi plots default status par reset ho gaye');
+    }
   };
 
 
@@ -239,6 +291,27 @@ export default function App() {
 
   return (
     <div className="app">
+      {/* Toast Notification */}
+      {toastMsg && (
+        <div style={{
+          position: 'fixed',
+          top: '20px',
+          left: '50%',
+          transform: 'translateX(-50%)',
+          zIndex: 9999,
+          backgroundColor: '#0f172a',
+          color: '#ffffff',
+          padding: '8px 18px',
+          borderRadius: '20px',
+          fontSize: '0.85rem',
+          fontWeight: '600',
+          boxShadow: '0 4px 14px rgba(0,0,0,0.3)',
+          border: '1px solid #334155'
+        }}>
+          {toastMsg}
+        </div>
+      )}
+
       {/* Header */}
       <header className="site-header">
         <div className="header-title">
@@ -253,15 +326,21 @@ export default function App() {
             </button>
           </div>
         </div>
-        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center' }}>
-           <span style={{ fontSize: '0.8rem', marginRight: '10px' }}>Mode: {authStatus === 'edit' ? 'Edit' : 'View'}</span>
+        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+           {authStatus === 'edit' && (
+             <button onClick={handleResetStatuses} style={{ padding: '4px 10px', borderRadius: '4px', border: '1px solid #f87171', background: 'transparent', color: '#f87171', cursor: 'pointer', fontSize: '0.8rem' }} title="Reset all plot statuses to default">
+               Reset Statuses
+             </button>
+           )}
+           <span style={{ fontSize: '0.8rem' }}>Mode: {authStatus === 'edit' ? 'Edit' : 'View'}</span>
            <button onClick={() => { 
              if (authStatus === 'edit') {
                setAuthStatus('view');
+               showToast('Logged out. Saved plot statuses remain preserved.');
              } else {
                setAuthStatus('pending');
              }
-           }} style={{ padding: '4px 10px', borderRadius: '4px', border: '1px solid #fff', background: 'transparent', color: '#fff', cursor: 'pointer', marginRight: '10px' }}>
+           }} style={{ padding: '4px 10px', borderRadius: '4px', border: '1px solid #fff', background: 'transparent', color: '#fff', cursor: 'pointer' }}>
              {authStatus === 'edit' ? 'Logout' : 'Admin Login'}
            </button>
         </div>
